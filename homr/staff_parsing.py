@@ -301,6 +301,134 @@ def _dewarp_staff(
     return staff.transform_coordinates(transform_coordinates)
 
 
+def _column_runs(ink: NDArray, left: int, right: int) -> list[tuple[int, int]]:
+    columns = np.count_nonzero(ink[:, left:right], axis=0) >= 2
+    edges = np.flatnonzero(np.diff(np.pad(columns.astype(np.int8), 1))) + left
+    return [(int(start), int(stop)) for start, stop in zip(edges[::2], edges[1::2])]
+
+
+def _blank_after_bass_clef(prefix: NDArray, unit: float) -> bool:
+    """Require a unique bass-clef body and dot pair before a clear note gap.
+
+    The patch uses staff-aligned grayscale samples. Four central rows per
+    space avoid removing strokes from a prospective meter alongside staff rules.
+    """
+    ink = prefix < 128
+    upper, lower = ink[2:6], ink[10:14]
+    dots_above = _column_runs(upper, 0, prefix.shape[1])
+    dots_below = _column_runs(lower, 0, prefix.shape[1])
+    pairs = []
+    for a, b in dots_above:
+        for c, d in dots_below:
+            if not all(.22 * unit <= width <= .7 * unit for width in (b - a, d - c)):
+                continue
+            if abs(a + b - c - d) > .5 * unit:
+                continue
+            left, right = min(a, c), max(b, d)
+            note_gap = prefix.shape[1] - right + 1
+            if right - left - 1 > .7 * unit or not 1.4 * unit <= note_gap <= 5 * unit:
+                continue
+            arc_left = max(0, left - round(3.5 * unit))
+            arc_right = left - round(.18 * unit)
+            arcs = [
+                (start, stop)
+                for start, stop in _column_runs(lower, arc_left, arc_right)
+                if .65 * unit <= stop - start <= 1.5 * unit
+                and .12 * unit <= left - stop + 1 <= .7 * unit
+            ]
+            if len(arcs) != 1:
+                continue
+            start, stop = arcs[0]
+            if not np.any(prefix[18:22, max(0, start - round(.7 * unit)) : start + 1] < 110):
+                continue
+            if not np.any(prefix[2:6, start:stop] < 110):
+                continue
+            if not np.any(prefix[2:6, a:b] < 110) or not np.any(prefix[10:14, c:d] < 110):
+                continue
+            bands = np.concatenate([ink[row : row + 4] for row in (2, 10, 18, 26)])
+            runs = _column_runs(bands, 0, left)
+            body = next((run for run in runs if run[0] <= start and stop <= run[1]), None)
+            if body is None or not 1.2 * unit <= body[1] - body[0] <= 3.1 * unit:
+                continue
+            dividers = [run for run in runs if run[1] <= body[0]]
+            if not all(
+                finish - begin <= unit
+                and np.all(np.count_nonzero(bands[:, begin:finish], axis=1) > 0)
+                for begin, finish in dividers
+            ):
+                continue
+            if dividers and body[0] - dividers[-1][1] > unit:
+                continue
+            first_ink = dividers[-1][1] + 1 if dividers else 0
+            # Inspect the complete unclaimed interline region, allowing one pixel
+            # for antialiasing around the clef and an opening bar or bracket.
+            background = np.concatenate(
+                [prefix[row : row + 4] for row in (2, 10, 18, 26)]
+            )
+            leading = background[:, first_ink : body[0] - 1]
+            faint_edge = leading < 158
+            # A single faint row between touching divider/clef edges is
+            # antialiasing, provided the entire gap is less than half a space.
+            touching_edges = bool(dividers) and leading.shape[1] < .5 * unit
+            if np.any(faint_edge) and (
+                not touching_edges or np.any(leading < 128)
+                or np.count_nonzero(np.any(faint_edge, axis=1)) > 1
+            ):
+                continue
+            if np.any(background[:, body[1] + 1 : left - 1] < 158):
+                continue
+            if np.any(background[8:, body[1] + 1 : right] < 158):
+                continue
+            if np.any(background[:, right + 1 :] < 158):
+                continue
+            pairs.append(right)
+    return len(pairs) == 1
+
+
+def _bass_staff_prefix(staff: Staff, image: NDArray) -> NDArray | None:
+    if staff.is_grandstaff or len(staff.grid) < 2 or len(staff.grid[0].y) != 5:
+        return None
+    notes = staff.get_notes()
+    unit = staff.average_unit_size
+    if not notes or not math.isfinite(unit) or unit < 5:
+        return None
+    note = min(notes, key=lambda item: item.center[0])
+    left = math.ceil(staff.grid[0].x)
+    right = round(note.center[0] - note.box.size[0] / 2 - .25 * unit)
+    if not (0 < left < right < image.shape[1] and 4 * unit <= right - left <= 18 * unit):
+        return None
+    x = np.arange(left, right)
+    grid_x = [point.x for point in staff.grid]
+    lines = np.array([point.y for point in staff.grid])
+    staff_y = np.array([np.interp(x, grid_x, line) for line in lines.T])
+    # Sample eight rows per staff space, interpolating between the detected rules.
+    y = np.round(
+        np.concatenate(
+            [np.linspace(top, bottom, 8, endpoint=False) for top, bottom in zip(staff_y, staff_y[1:])]
+        )
+    ).astype(int)
+    if np.any(y < 1) or np.any(y >= image.shape[0] - 1):
+        return None
+    prefix = image[y, x]
+    return cv2.cvtColor(prefix, cv2.COLOR_BGR2GRAY) if prefix.ndim == 3 else prefix
+
+
+def _mark_unprinted_meter(staff: Staff, image: NDArray, symbols: list[EncodedSymbol]) -> None:
+    # A rest or another opening symbol makes the first-note boundary ambiguous.
+    first_note = next((i for i, s in enumerate(symbols) if s.rhythm.startswith("note_")), 0)
+    prefix = symbols[:first_note]
+    if not prefix or prefix[0].rhythm != "clef_F4":
+        return
+    time = [s for s in prefix if s.rhythm.startswith("timeSignature/")]
+    if len(time) != 1 or any(
+        not s.rhythm.startswith(("keySignature_", "timeSignature/")) for s in prefix[1:]
+    ):
+        return
+    staff_prefix = _bass_staff_prefix(staff, image)
+    if staff_prefix is not None and _blank_after_bass_clef(staff_prefix, staff.average_unit_size):
+        time[0].unprinted_time_signature = True
+
+
 def parse_staff_image(
     debug: Debug, index: int, staff: Staff, image: NDArray, regions: StaffRegions, config: Config
 ) -> list[EncodedSymbol]:
@@ -309,6 +437,7 @@ def parse_staff_image(
     )
     eprint("Running TrOmr inference on staff image", index)
     result = parse_staff_tromr(staff_image=staff_image, staff=transformed_staff, config=config)
+    _mark_unprinted_meter(staff, image, result)
     if debug.debug:
         result_image = staff_image.copy()
         for i, symbol in enumerate(result):

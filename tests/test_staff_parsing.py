@@ -1,7 +1,16 @@
 import unittest
+import xml.etree.ElementTree as ET
+
+import numpy as np
 
 from homr.model import MultiStaff, Staff, StaffPoint
-from homr.staff_parsing import _ensure_same_number_of_staffs, _get_number_of_voices
+from homr.music_xml_generator import XmlGeneratorArguments, generate_xml
+from homr.staff_parsing import (
+    _blank_after_bass_clef,
+    _ensure_same_number_of_staffs,
+    _get_number_of_voices,
+)
+from homr.transformer.vocabulary import EncodedSymbol
 
 
 def make_staff(number: int, is_grandstaff: bool = False) -> Staff:
@@ -20,6 +29,47 @@ def _layouts(result: list[MultiStaff]) -> list[list[bool]]:
 
 
 class TestStaffParsing(unittest.TestCase):
+    def test_bass_clef_prefix_requires_blank_readable_interlines(self) -> None:
+        prefix = np.full((32, 72), 190, dtype=np.uint8)
+        prefix[2:6, 22:26] = 70
+        prefix[2:14, 32:41] = 70
+        prefix[18:22, 25:37] = 70
+        prefix[2:6, 43:47] = 70
+        prefix[10:14, 43:47] = 70
+        self.assertTrue(_blank_after_bass_clef(prefix, 10))
+
+        printed = prefix.copy()
+        printed[2:14, 51:55] = 65
+        printed[10:14, 51:59] = 65
+        printed[18:30, 54:59] = 65
+        printed[23:29, 50:54] = 65
+        self.assertFalse(_blank_after_bass_clef(printed, 10))
+        # Faint residual ink still makes the result inconclusive.
+        faint = prefix.copy()
+        faint[18:22, 53:58] = 150
+        self.assertFalse(_blank_after_bass_clef(faint, 10))
+        leading_ink = prefix.copy()
+        leading_ink[10:14, 8:16] = 60
+        leading_ink[18:22, 8:16] = 60
+        self.assertFalse(_blank_after_bass_clef(leading_ink, 10))
+        self.assertFalse(_blank_after_bass_clef(prefix[:, 42:], 10))
+        dotless = prefix.copy()
+        dotless[10:14, 43:47] = 190
+        self.assertFalse(_blank_after_bass_clef(dotless, 10))
+
+    def test_raster_evidence_only_adds_meter_provenance(self) -> None:
+        time = EncodedSymbol("timeSignature/4")
+        staff = [
+            EncodedSymbol("clef_F4"), time, EncodedSymbol("note_4", "C3"), EncodedSymbol("barline")
+        ]
+        without_evidence = generate_xml(XmlGeneratorArguments(), [staff], "")
+        time.unprinted_time_signature = True
+        with_evidence = generate_xml(XmlGeneratorArguments(), [staff], "")
+        meter = with_evidence.find(".//time[@time-origin='unprinted']")
+        assert meter is not None
+        del meter.attrib["time-origin"]
+        self.assertEqual(ET.tostring(with_evidence), ET.tostring(without_evidence))
+
     def test_ensure_same_number_of_staffs_already_uniform(self) -> None:
         staffs = [make_row(i, is_grandstaff=True) for i in range(4)]
 
