@@ -57,6 +57,38 @@ class TestStaffParsing(unittest.TestCase):
         dotless[10:14, 43:47] = 190
         self.assertFalse(_blank_after_bass_clef(dotless, 10))
 
+    def test_fragmented_bass_clef_requires_a_complete_opening_divider_pair(self) -> None:
+        prefix = np.full((32, 132), 190, dtype=np.uint8)
+        prefix[:, 32:44] = 70
+        prefix[:, 47:54] = 70
+        prefix[2:6, 60:70] = 70
+        prefix[4:6, 72:73] = 70
+        prefix[2:6, 82:90] = 70
+        prefix[10:14, 82:94] = 70
+        prefix[18:22, 74:86] = 70
+        prefix[2:6, 98:103] = 70
+        prefix[10:14, 97:104] = 70
+        prefix[10:14, 95:96] = 145
+        prefix[26:30, 20:23] = 145
+        self.assertTrue(_blank_after_bass_clef(prefix, 13))
+
+        for row in (2, 10, 18, 26):
+            with self.subTest(staff_space=row):
+                printed = prefix.copy()
+                printed[row : row + 4, 110:115] = 65
+                self.assertFalse(_blank_after_bass_clef(printed, 13))
+        faint = prefix.copy()
+        faint[18:22, 110:113] = 151
+        self.assertFalse(_blank_after_bass_clef(faint, 13))
+
+        self.assertFalse(_blank_after_bass_clef(prefix[:, 39:], 13))
+        self.assertFalse(_blank_after_bass_clef(prefix[:, 46:], 13))
+        self.assertFalse(_blank_after_bass_clef(prefix[:, 97:], 13))
+        stems_or_lyrics = prefix.copy()
+        stems_or_lyrics[:18, 32:44] = 190
+        stems_or_lyrics[22:, 47:54] = 190
+        self.assertFalse(_blank_after_bass_clef(stems_or_lyrics, 13))
+
     def test_raster_evidence_only_adds_meter_provenance(self) -> None:
         time = EncodedSymbol("timeSignature/4")
         staff = [

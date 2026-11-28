@@ -307,6 +307,19 @@ def _column_runs(ink: NDArray, left: int, right: int) -> list[tuple[int, int]]:
     return [(int(start), int(stop)) for start, stop in zip(edges[::2], edges[1::2])]
 
 
+def _has_opening_divider_pair(ink: NDArray, runs: list[tuple[int, int]], unit: float) -> bool:
+    if len(runs) != 2:
+        return False
+    (first_start, first_end), (second_start, _) = runs
+    if first_start == 0 or not .15 * unit <= second_start - first_end <= .45 * unit:
+        return False
+    return all(
+        .3 * unit <= end - start <= unit
+        and np.count_nonzero(np.all(ink[:, start:end], axis=0)) >= .2 * unit
+        for start, end in runs
+    )
+
+
 def _blank_after_bass_clef(prefix: NDArray, unit: float) -> bool:
     """Require a unique bass-clef body and dot pair before a clear note gap.
 
@@ -347,8 +360,29 @@ def _blank_after_bass_clef(prefix: NDArray, unit: float) -> bool:
                 continue
             bands = np.concatenate([ink[row : row + 4] for row in (2, 10, 18, 26)])
             runs = _column_runs(bands, 0, left)
-            body = next((run for run in runs if run[0] <= start and stop <= run[1]), None)
-            if body is None or not 1.2 * unit <= body[1] - body[0] <= 3.1 * unit:
+            body_index = next(
+                (i for i, (begin, end) in enumerate(runs) if begin <= start and stop <= end), None
+            )
+            if body_index is None:
+                continue
+            body = runs[body_index]
+            # Sampling between the staff rules can split the clef's curve.
+            # Rejoin only short breaks after a complete, nearby divider pair.
+            fragments = runs[2 : body_index + 1]
+            fragmented_body = (
+                len(fragments) > 1
+                and _has_opening_divider_pair(ink, runs[:2], unit)
+                and not any(
+                    np.any(np.all(ink[:, begin:end], axis=0)) for begin, end in fragments
+                )
+                and all(
+                    0 < right[0] - left[1] <= .2 * unit
+                    for left, right in zip(fragments, fragments[1:])
+                )
+            )
+            if fragmented_body:
+                body = (fragments[0][0], body[1])
+            if not 1.2 * unit <= body[1] - body[0] <= 3.1 * unit:
                 continue
             dividers = [run for run in runs if run[1] <= body[0]]
             if not all(
@@ -375,7 +409,13 @@ def _blank_after_bass_clef(prefix: NDArray, unit: float) -> bool:
                 or np.count_nonzero(np.any(faint_edge, axis=1)) > 1
             ):
                 continue
-            if np.any(background[:, body[1] + 1 : left - 1] < 158):
+            before_dots = background[:, body[1] + 1 : left - 1]
+            # A narrow, faint transition into the two dot bands can be a clef
+            # edge. The lower bands and the entire post-dot gap must stay clear.
+            if np.any(before_dots < 158) and (
+                not fragmented_body or before_dots.shape[1] > .15 * unit
+                or np.any(before_dots[:8] < 128)
+            ):
                 continue
             if np.any(background[8:, body[1] + 1 : right] < 158):
                 continue
