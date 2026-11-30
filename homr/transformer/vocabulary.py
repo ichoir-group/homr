@@ -305,6 +305,7 @@ class EncodedSymbol:
         self.coordinates = coordinates
         self._duration: SymbolDuration | None = None
         self.unprinted_time_signature = False
+        self.ambiguous_time_signature = False
 
     def is_control_symbol(self) -> bool:
         return self.rhythm in ("BOS", "EOS", "PAD")

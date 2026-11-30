@@ -513,13 +513,20 @@ def _bass_staff_prefix(staff: Staff, image: NDArray, extra_unit: float = 0) -> N
 
 
 def _mark_unprinted_meter(staff: Staff, image: NDArray, symbols: list[EncodedSymbol]) -> None:
-    # A rest or another opening symbol makes the first-note boundary ambiguous.
-    first_note = next((i for i, s in enumerate(symbols) if s.rhythm.startswith("note_")), 0)
-    prefix = symbols[:first_note]
-    if not prefix or prefix[0].rhythm != "clef_F4":
+    # The transformer identifies a denominator but derives the numerator from
+    # durations. Until raster evidence proves absence, this opening is uncertain.
+    first_event = next((i for i, s in enumerate(symbols) if s.rhythm.startswith(("note_", "rest_"))), len(symbols))
+    prefix = symbols[:first_event]
+    clefs = [s for s in prefix if s.rhythm.startswith("clef_")]
+    # An omitted clef cannot establish another staff type or optical evidence.
+    if len(clefs) > 1 or (clefs and clefs[0].rhythm != "clef_F4"):
         return
     time = [s for s in prefix if s.rhythm.startswith("timeSignature/")]
-    if len(time) != 1 or any(
+    if len(time) != 1:
+        return
+    time[0].ambiguous_time_signature = True
+    # The blank scan requires a note boundary and a simple, complete prefix.
+    if not prefix or prefix[0].rhythm != "clef_F4" or first_event == len(symbols) or not symbols[first_event].rhythm.startswith("note_") or any(
         not s.rhythm.startswith(("keySignature_", "timeSignature/")) for s in prefix[1:]
     ):
         return
@@ -532,6 +539,7 @@ def _mark_unprinted_meter(staff: Staff, image: NDArray, symbols: list[EncodedSym
                 extended, staff.average_unit_size, staff_prefix.shape[1]
             )
         if absent:
+            time[0].ambiguous_time_signature = False
             time[0].unprinted_time_signature = True
 
 

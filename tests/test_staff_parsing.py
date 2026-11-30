@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -10,6 +11,7 @@ from homr.staff_parsing import (
     _blank_after_merged_bass_clef,
     _ensure_same_number_of_staffs,
     _get_number_of_voices,
+    _mark_unprinted_meter,
 )
 from homr.transformer.vocabulary import EncodedSymbol
 
@@ -124,6 +126,66 @@ class TestStaffParsing(unittest.TestCase):
         dotless[2:6, 142:150] = 190
         self.assertFalse(_blank_after_merged_bass_clef(dotless, unit, limit))
         self.assertFalse(_blank_after_merged_bass_clef(prefix[:, 85:], unit, limit - 85))
+
+    def test_bass_opening_without_proven_absence_stays_ambiguous(self) -> None:
+        image = np.zeros((32, 32), dtype=np.uint8)
+        for ending in ([EncodedSymbol("note_4", "C3")], [EncodedSymbol("rest_4")], []):
+            with self.subTest(ending=ending):
+                time = EncodedSymbol("timeSignature/4")
+                symbols = [EncodedSymbol("clef_F4"), time, *ending]
+                with patch("homr.staff_parsing._bass_staff_prefix", return_value=None):
+                    _mark_unprinted_meter(make_staff(1), image, symbols)
+                self.assertTrue(time.ambiguous_time_signature)
+                self.assertFalse(time.unprinted_time_signature)
+
+        time = EncodedSymbol("timeSignature/4")
+        symbols = [time, EncodedSymbol("note_4", "C3")]
+        _mark_unprinted_meter(make_staff(1), image, symbols)
+        self.assertTrue(time.ambiguous_time_signature)
+
+        time = EncodedSymbol("timeSignature/4")
+        symbols = [EncodedSymbol("clef_G2"), time, EncodedSymbol("note_4", "C4")]
+        _mark_unprinted_meter(make_staff(1), image, symbols)
+        self.assertFalse(time.ambiguous_time_signature)
+
+    def test_visible_stacked_numerals_do_not_become_proven_absent(self) -> None:
+        import cv2
+
+        unit, limit = 14.325, 175
+        prefix = np.full((32, 193), 190, dtype=np.uint8)
+        prefix[:, 80:104] = 50
+        prefix[2:6, 107:118] = 60
+        prefix[2:6, 127:139] = 60
+        prefix[2:6, 142:150] = 60
+        prefix[10:14, 110:117] = 60
+        prefix[10:14, 127:150] = 60
+        prefix[10:12, 138:142] = 120
+        prefix[12:14, 138:142] = 160
+        prefix[18:22, 118:136] = 60
+        mask = np.zeros_like(prefix)
+        cv2.putText(mask, "6", (158, 13), cv2.FONT_HERSHEY_SIMPLEX, .38, 255, 1, cv2.LINE_AA)
+        cv2.putText(mask, "4", (158, 29), cv2.FONT_HERSHEY_SIMPLEX, .38, 255, 1, cv2.LINE_AA)
+        printed = np.clip(prefix.astype(float) - mask.astype(float) * 40 / 255, 0, 255).astype(np.uint8)
+        time = EncodedSymbol("timeSignature/4")
+        from types import SimpleNamespace
+        staff = SimpleNamespace(average_unit_size=unit)
+        symbols = [EncodedSymbol("clef_F4"), time, EncodedSymbol("note_4", "C3")]
+        with patch("homr.staff_parsing._bass_staff_prefix", side_effect=[printed[:, :limit], printed]):
+            _mark_unprinted_meter(staff, np.zeros((32, 193), dtype=np.uint8), symbols)
+        self.assertTrue(time.ambiguous_time_signature)
+        self.assertFalse(time.unprinted_time_signature)
+
+    def test_ambiguous_marker_preserves_candidate_and_notation(self) -> None:
+        time = EncodedSymbol("timeSignature/4")
+        staff = [EncodedSymbol("clef_F4"), time, EncodedSymbol("note_4", "C3"), EncodedSymbol("barline")]
+        original = generate_xml(XmlGeneratorArguments(), [staff], "")
+        time.ambiguous_time_signature = True
+        marked = generate_xml(XmlGeneratorArguments(), [staff], "")
+        meter = marked.find(".//time[@time-origin='ambiguous']")
+        assert meter is not None
+        self.assertEqual(meter.findtext("beat-type"), "4")
+        del meter.attrib["time-origin"]
+        self.assertEqual(ET.tostring(original), ET.tostring(marked))
 
     def test_raster_evidence_only_adds_meter_provenance(self) -> None:
         time = EncodedSymbol("timeSignature/4")

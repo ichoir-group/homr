@@ -527,7 +527,10 @@ def build_clef(model_clef: EncodedSymbol, attributes: ET.Element) -> None:
 def build_time_signature(
     model_time_signature: EncodedSymbol, attributes: ET.Element, state: ConversionState
 ) -> None:
-    provenance = {"time-origin": "unprinted"} if model_time_signature.unprinted_time_signature else {}
+    origin = "unprinted" if model_time_signature.unprinted_time_signature else (
+        "ambiguous" if model_time_signature.ambiguous_time_signature else None
+    )
+    provenance = {"time-origin": origin} if origin else {}
     time = ET.SubElement(attributes, "time", provenance)
     denominator = model_time_signature.rhythm.split("/")[1]
     beats = max(int(state.nominator * int(denominator)), 1)
