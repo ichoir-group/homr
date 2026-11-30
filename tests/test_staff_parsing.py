@@ -7,6 +7,7 @@ from homr.model import MultiStaff, Staff, StaffPoint
 from homr.music_xml_generator import XmlGeneratorArguments, generate_xml
 from homr.staff_parsing import (
     _blank_after_bass_clef,
+    _blank_after_merged_bass_clef,
     _ensure_same_number_of_staffs,
     _get_number_of_voices,
 )
@@ -88,6 +89,41 @@ class TestStaffParsing(unittest.TestCase):
         stems_or_lyrics[:18, 32:44] = 190
         stems_or_lyrics[22:, 47:54] = 190
         self.assertFalse(_blank_after_bass_clef(stems_or_lyrics, 13))
+
+    def test_merged_bass_dots_require_clear_context_and_reject_faint_ink(self) -> None:
+        import cv2
+
+        unit, limit = 14.325, 175
+        prefix = np.full((32, 193), 190, dtype=np.uint8)
+        prefix[:, 80:104] = 50
+        prefix[2:6, 107:118] = 60
+        prefix[2:6, 127:139] = 60
+        prefix[2:6, 142:150] = 60
+        prefix[10:14, 110:117] = 60
+        prefix[10:14, 127:150] = 60
+        prefix[10:12, 138:142] = 120
+        prefix[12:14, 138:142] = 160
+        prefix[18:22, 118:136] = 60
+        self.assertTrue(_blank_after_merged_bass_clef(prefix, unit, limit))
+        self.assertFalse(_blank_after_merged_bass_clef(prefix[:, :limit], unit, limit))
+        for row in (2, 10, 18, 26):
+            for x in (151, 158, 166, 172, 174):
+                with self.subTest(row=row, x=x):
+                    marked = prefix.copy()
+                    marked[row : row + 4, x : min(x + 3, limit)] -= 20
+                    self.assertFalse(_blank_after_merged_bass_clef(marked, unit, limit))
+        for x in (151, 155, 160, 165):
+            with self.subTest(printed_meter_x=x):
+                mask = np.zeros_like(prefix)
+                cv2.putText(mask, "6", (x, 13), cv2.FONT_HERSHEY_SIMPLEX, .38, 255, 1, cv2.LINE_AA)
+                cv2.putText(mask, "4", (x, 29), cv2.FONT_HERSHEY_SIMPLEX, .38, 255, 1, cv2.LINE_AA)
+                marked = np.clip(prefix.astype(float) - mask.astype(float) * 40 / 255, 0, 255).astype(np.uint8)
+                self.assertFalse(_blank_after_merged_bass_clef(marked, unit, limit))
+        # Missing one of the two local minima is uncertain, as is a clipped clef.
+        dotless = prefix.copy()
+        dotless[2:6, 142:150] = 190
+        self.assertFalse(_blank_after_merged_bass_clef(dotless, unit, limit))
+        self.assertFalse(_blank_after_merged_bass_clef(prefix[:, 85:], unit, limit - 85))
 
     def test_raster_evidence_only_adds_meter_provenance(self) -> None:
         time = EncodedSymbol("timeSignature/4")

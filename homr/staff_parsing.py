@@ -425,7 +425,66 @@ def _blank_after_bass_clef(prefix: NDArray, unit: float) -> bool:
     return len(pairs) == 1
 
 
-def _bass_staff_prefix(staff: Staff, image: NDArray) -> NDArray | None:
+def _blank_after_merged_bass_clef(prefix: NDArray, unit: float, limit: int) -> bool:
+    """Recognize merged bass dots only when the following gap is readable.
+
+    The last staff space beyond ``limit`` supplies background context; it is
+    not treated as proof of a blank gap. Geometry is in staff spaces. The
+    grayscale checks deliberately decline marginal or locally uneven images.
+    """
+    if limit < 7 or limit >= prefix.shape[1]:
+        return False
+    ink = prefix < 128
+    bands = np.concatenate([ink[row : row + 4] for row in (2, 10, 18, 26)])
+    runs = [(a, b) for a, b in _column_runs(bands, 0, limit) if b - a >= .2 * unit]
+    if len(runs) != 2:
+        return False
+    (divider_left, divider_right), (body_left, body_right) = runs
+    if not (
+        divider_left > 0
+        and .8 * unit <= divider_right - divider_left <= 2 * unit
+        and .1 * unit <= body_left - divider_right <= .4 * unit
+        and 2 * unit <= body_right - body_left <= 3.3 * unit
+        and np.any(np.all(ink[:, divider_left:divider_right], axis=0))
+        and 1.4 * unit <= limit - body_right + 1 <= 5 * unit
+    ):
+        return False
+    upper = _column_runs(ink[2:6], body_left, body_right)
+    if len(upper) < 2:
+        return False
+    a, b = upper[-1]
+    if b != body_right or not .22 * unit <= b - a <= .7 * unit:
+        return False
+    dot = (a + b) // 2
+    if dot - round(.45 * unit) < body_left:
+        return False
+    for row in (2, 10):
+        profile = prefix[row : row + 4].mean(axis=0)
+        trough = profile[max(a, dot - 1) : min(b, dot + 2)].mean()
+        saddle = profile[dot - round(.45 * unit) : dot - round(.25 * unit)].mean()
+        # Dots need a dark center and a visible separation from the clef body.
+        if trough >= 110 or saddle - trough < 15:
+            return False
+        if np.any(np.diff(profile[body_right : body_right + 4]) < -1):
+            return False
+    for row in (2, 10, 18, 26):
+        profile = prefix[row : row + 4].mean(axis=0).astype(np.float32)
+        kernel = np.ones((1, max(3, round(unit)) | 1), np.uint8)
+        paper = cv2.morphologyEx(profile.reshape(1, -1), cv2.MORPH_CLOSE, kernel)[0]
+        # An 11-level local dip, or a 9-level dip spanning .2 spaces,
+        # is possible faint notation, not evidence of blank paper.
+        deviations = paper - profile
+        if np.any(np.diff(profile[limit - 7 : limit]) < -6):
+            return False
+        for threshold, width in ((9, max(3, round(.2 * unit))), (11, 1)):
+            bad = deviations[body_right:limit] >= threshold
+            edges = np.flatnonzero(np.diff(np.pad(bad.astype(np.int8), 1)))
+            if any(end - start >= width for start, end in zip(edges[::2], edges[1::2])):
+                return False
+    return True
+
+
+def _bass_staff_prefix(staff: Staff, image: NDArray, extra_unit: float = 0) -> NDArray | None:
     if staff.is_grandstaff or len(staff.grid) < 2 or len(staff.grid[0].y) != 5:
         return None
     notes = staff.get_notes()
@@ -434,7 +493,7 @@ def _bass_staff_prefix(staff: Staff, image: NDArray) -> NDArray | None:
         return None
     note = min(notes, key=lambda item: item.center[0])
     left = math.ceil(staff.grid[0].x)
-    right = round(note.center[0] - note.box.size[0] / 2 - .25 * unit)
+    right = round(note.center[0] - note.box.size[0] / 2 + (extra_unit - .25) * unit)
     if not (0 < left < right < image.shape[1] and 4 * unit <= right - left <= 18 * unit):
         return None
     x = np.arange(left, right)
@@ -465,8 +524,15 @@ def _mark_unprinted_meter(staff: Staff, image: NDArray, symbols: list[EncodedSym
     ):
         return
     staff_prefix = _bass_staff_prefix(staff, image)
-    if staff_prefix is not None and _blank_after_bass_clef(staff_prefix, staff.average_unit_size):
-        time[0].unprinted_time_signature = True
+    if staff_prefix is not None:
+        absent = _blank_after_bass_clef(staff_prefix, staff.average_unit_size)
+        if not absent:
+            extended = _bass_staff_prefix(staff, image, extra_unit=1.25)
+            absent = extended is not None and _blank_after_merged_bass_clef(
+                extended, staff.average_unit_size, staff_prefix.shape[1]
+            )
+        if absent:
+            time[0].unprinted_time_signature = True
 
 
 def parse_staff_image(
